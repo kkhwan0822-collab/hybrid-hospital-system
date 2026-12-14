@@ -1,93 +1,84 @@
 # 중소형 병원 하이브리드 클라우드 보안 아키텍처 (Wazuh 기반 SIEM)
 
-- **기간**: 2026.4 ~ 2026.6 (2개월) / **형태**: 팀 프로젝트(3인)
-- **담당**: Wazuh 기반 SIEM 설계·구축, 장애 자동복구 아키텍처
-- 온프레미스(민감 데이터) + AWS(운영) + GCP(DR) 3중 구조를 Wazuh로 통합 관제
+- **기간**: 2026.04 ~ 2026.06 (2개월) / **형태**: 팀 프로젝트 (3인)
+- **담당**: Wazuh 보안 관제 인프라 설계와 구축, 탐지 규칙 작성, 관제 서버 장애 자동 복구
+- 온프레미스(민감 데이터), AWS(운영), GCP(DR)로 나뉜 인프라의 로그를 Wazuh로 모아 통합 관제
+
+## 결과 요약
+
+- 관제 서버 장애 시 자동 복구 실측: **관제 3분 4초 / Indexer 3분 9초 / 모니터링 1분 58초** (목표 10분)
+- 진료 시간 외 DB 접근 등 탐지와 억제 규칙 **220여 개** 작성, `wazuh-logtest`로 하나씩 검증 후 적용
+- 랜섬웨어 시나리오를 재현해 단계별 탐지와 Slack 알림 확인
 
 ![Wazuh 아키텍처](./images/wazuh_architecture.png)
 
 ## 왜 Wazuh인가
 
-- 서버의 로그와 행위를 실시간으로 감시해 보안 위협을 탐지하는 오픈소스 SIEM. 우리 환경(온프레미스+AWS+GCP 3중 구조)에 맞게 탐지 룰을 처음부터 직접 설계할 수 있음.
-- 2023년 세브란스병원 내부자 유출 사건(약 5만 명 환자기록)을 참고해, 가장 큰 위협은 외부 해킹이 아니라 내부자의 비정상적 데이터 접근이라고 판단
+- 서버의 로그와 행위를 실시간으로 감시해 보안 위협을 탐지하는 오픈소스 SIEM
+- 온프레미스, AWS, GCP 환경에 맞춰 탐지 규칙을 처음부터 직접 설계할 수 있음
 - 목표는 사전 차단이 아니라 빠른 탐지
 
 ## 왜 Ansible인가
 
-- Wazuh는 설치 순서와 설정이 복잡한 공식 권장 배포 방식이라, 순서가 하나라도 틀리면 설치 자체가 불가능.
-- 태그 기반 플레이북으로 룰/에이전트/모니터링을 구간별로 분리 → 특정 단계에서 오류가 나도 그 부분만 재실행 가능 (초기 개발 단계에서 특히 유용).
-- 서버 추가·룰 일괄 배포가 필요할 때도 플레이북 한 번으로 전체 서버에 동일 적용 가능해 확장성 확보.
+- Wazuh는 설치 순서가 하나라도 틀리면 설치 자체가 안 되고, Wazuh 공식 문서도 Ansible 배포를 권장
+- 태그 기반 플레이북으로 설치, 설정, 룰, 에이전트, 모니터링을 구간별로 분리 → 오류가 난 구간만 다시 실행 가능
+- 서버 추가나 룰 변경 시 플레이북 한 번으로 전체 서버에 같은 설정 적용
+
+## 탐지 규칙
+
+- 진료 시간 외 DB 접근, 내부자 유출 등 탐지 규칙과 정상 트래픽 억제 규칙 220여 개를 직접 작성
+- 모든 규칙은 `wazuh-logtest`로 하나씩 검증한 뒤 적용
+- 억제 규칙은 적용 후 대시보드에 더 이상 뜨지 않는지 하나씩 확인
+- Slack 알림은 level 12 이상만 전송해 알림 피로를 줄임
 
 ## 핵심 설계 포인트
 
-- **Terraform 인프라 코드화**: CloudTrail, GuardDuty, VPC Flow Log, WAF, VPN, S3, Lambda까지 보안 인프라 전체를 코드로 관리. IAM은 리소스/액션 단위 최소 권한(예: KMS Decrypt를 `kms:ViaService` 조건으로 S3 경유만 허용). GitHub-Terraform Cloud VCS 연동으로 푸시 시 Plan 자동 실행, Apply만 수동 승인하는 배포 파이프라인 구성.
-- **Bedrock 일일 보안 보고서**: `EventBridge(08:30) → Lambda → S3 로그+취약점 데이터 → Bedrock(Claude Haiku) → Slack`. 로그 외부 유출을 막기 위해 AWS 내부망만 사용, Bedrock이 데이터를 모델 학습에 쓰지 않는다는 점을 확인 후 채택. 보고서 형식이 정형화돼 있어 저비용 Haiku로 충분하다고 판단.
-- **Prometheus/Grafana 통합 모니터링**: Wazuh(보안 이벤트)와 별개로 인프라 전반 상태를 볼 단일 EC2 구성. Alloy를 각 서버(AWS/GCP/온프레미스)에 배치해 메트릭을 Push로 수집, 데이터는 별도 EBS에 분리 저장해 인스턴스 재생성과 무관하게 보존. 프로세스 다운과 EC2 자체 장애를 구분해 다른 CloudWatch 알람 경로로 대응.
-- **장애 자동복구**: Wazuh Manager·Indexer·모니터링 서버 각각 골든 AMI + Lambda 기반 자동복구 구성. EventBridge가 EC2 중지/종료를 즉시 감지 → Lambda가 최신 AMI로 재생성, 데이터는 별도 EBS로 분리해 인스턴스 재구축돼도 유지.
-- **ISMS-P 로그 보존 체계**: 접근기록 1년 이상 보존, 위변조 방지(S3 버저닝 + KMS 암호화) 등 컴플라이언스 요구사항을 아키텍처에 반영.
+- **Terraform 코드 관리**: 담당한 관제와 로그 수집 인프라(CloudTrail, GuardDuty, VPC Flow Log, VPN, WAF 로그 수집, S3, Lambda)를 코드로 관리. 비밀번호와 서버 IP는 Terraform Cloud sensitive 변수로 설정. GitHub와 Terraform Cloud를 연동해 merge 시 Plan 자동 실행, Apply는 결과를 확인한 뒤 수동 실행
+- **Bedrock 일일 보안 보고서**: `EventBridge(08:30) → Lambda → S3 로그와 취약점 데이터 → Bedrock(Claude Haiku) → Slack`. 무엇부터 볼지 정하는 참고용 보고서라 Haiku로 충분하다고 판단
+- **Prometheus, Grafana 모니터링**: Wazuh(보안 이벤트)와 별도로 인프라 상태를 보는 모니터링 서버 구성. 각 서버(AWS, GCP, 온프레미스)에 Alloy를 두고 지표를 Push로 수집. 프로세스 다운과 EC2 장애를 구분해 다른 알람 경로로 대응
+- **장애 자동 복구**: 관제, Indexer, 모니터링 서버 각각 골든 AMI와 Lambda로 자동 복구. EventBridge가 EC2 중지와 종료를 감지하면 Lambda가 같은 고정 IP로 서버를 다시 생성. Indexer와 모니터링 서버는 데이터를 별도 EBS에 두고 새 서버에 다시 연결해 데이터 유지
+  - 복구 영상: [관제, Indexer, 모니터링 서버 복구](https://github.com/kkhwan0822-collab/hybrid-hospital-system/issues/2)
+- **ISMS-P 로그 보존**: 보안 로그 2년 보존, 90일 후 Glacier 이동, S3 버저닝과 KMS 암호화로 위변조 방지
 
-## 탐지 검증 — 랜섬웨어 시뮬레이션
+## 탐지 검증: 랜섬웨어 시뮬레이션
 
-`드로퍼 배포 → 권한 상승 → 파일 암호화 → 확장자 변경 → 원본 삭제` 전 과정을 재현해 검증.
+`드로퍼 배포 → 권한 상승 → 파일 암호화 → 확장자 변경 → 원본 삭제` 과정을 재현해 탐지 확인
 
 | 단계 | 결과 |
 |---|---|
-| 드로퍼 생성 / sudo root 전환 | level 14 / 8 → Slack |
-| 대량 암호화·확장자 변경·삭제 | level 15 → Slack |
+| 드로퍼 생성 | level 14 → Slack |
+| sudo root 전환 | level 8 → 대시보드 |
+| 대량 암호화, 확장자 변경, 원본 삭제 | level 15 → Slack |
 
 https://github.com/user-attachments/assets/d7541fd1-b508-431a-aafc-5c01944fed6c
 
 ## 트러블슈팅
 
-**1) Wazuh 이중화 → 단일 매니저 + Lambda 복구**
-Master-Worker 클러스터로 짰으나 대시보드가 Master API에만 종속돼 이중화 무의미. Worker 제거 후 골든 AMI + Lambda 자동복구로 전환. **RTO 목표 10분 → 실측 3분 10초.** (ASG 미사용 이유: Agent-Manager 인증서 공유 구조상 새 인스턴스를 기존 Agent가 인식 못함)
+**1) 마스터 중지 시 대시보드가 멈추는 이중화 한계 → 단일 서버와 Lambda 자동 복구**
+마스터와 워커 클러스터에서 마스터를 멈추자 워커의 대시보드도 멈춤. 인증 토큰이 마스터에만 있고 대시보드가 마스터 API에만 연결되는 구조임을 공식 문서로 확인. 관제 서버가 멈춰도 에이전트가 로그를 보관해 손실이 없으므로 서버를 한 대로 줄이고 Lambda 자동 복구로 보완. **목표 10분 → 실측 3분 4초**
 
-**2) Wodle 중복 수집 + 감지 지연**
-CloudWatch 기본 평가(60초×5회)로 감지에만 5분 이상 소요. Manager Cron으로 30초마다 메트릭 전송 + period 30초로 단축 → **감지 5분→60초.**
+**2) Indexer 단일 장애점**
+3대 클러스터는 비용상 어려워 단일 Indexer로 구성. 대신 1시간마다 S3 스냅샷(최근 5개 보관)과 Lambda 자동 복구로 이중 대비
 
-**3) Indexer 단일 장애점**
-3대 클러스터는 비용상 불가 → 단일 Indexer + DLM 1시간마다 스냅샷(24개 보관) + Lambda 자동복구 이중 안전장치.
+**3) 모니터링 Pull → Push 전환**
+node_exporter Pull 방식은 대상 서버가 내려가 있는 동안 지표를 놓침. Alloy Push로 전환. Prometheus 서버는 고정 IP가 필요해 ASG 대신 CloudWatch 알람(Reboot, Recover)과 Lambda 복구로 가용성 확보
 
-**4) 모니터링 Pull→Push 전환**
-node_exporter Pull 방식은 서버 다운 중 메트릭 유실. Alloy Push로 전환(8시간 버퍼링) → 대신 Prometheus 서버는 고정 IP 필요해 ASG 대신 CloudWatch Alarm(Reboot/Recover)으로 가용성 확보.
-
-**5) Lambda 복구 시 EBS 충돌 + KMS 권한**
-골든 AMI가 데이터 볼륨 붙은 채로 찍혀 복구 시 충돌 → 빈 볼륨 상태로 AMI 재생성. KMS 암호화 볼륨이라 Lambda 역할에 권한(`kms:Encrypt/Decrypt/ReEncrypt*/GenerateDataKey*/CreateGrant`) 5종 추가.
+**4) Lambda 복구 시 EBS 충돌과 KMS 권한**
+데이터 EBS가 붙은 채로 골든 AMI를 만들어 복구 시 빈 볼륨이 같은 자리에 생겨 충돌 → 데이터 EBS를 뗀 상태로 AMI 재생성. 볼륨이 KMS로 암호화되어 있어 Lambda 역할에 KMS 권한 5종(`kms:Encrypt/Decrypt/ReEncrypt*/GenerateDataKey*/CreateGrant`) 추가
 
 ## 로그 소스별 수집 구조
 
-12개 소스 각각 실시간성 요구 수준과 AWS 서비스별 제약이 달라, 같은 방식으로 묶지 않고 소스별로 경로를 다르게 설계했다.
+10개 소스마다 필요한 실시간성과 AWS 서비스별 제약이 달라 소스별로 수집 경로를 다르게 설계
 
 | 소스 | 수집 경로 | 비고 |
 |---|---|---|
-| 온프레미스 (auth.log, DB/EMR/Vault 감사, FIM) | Agent → Manager (직접) | Cron으로 S3 원본 백업(KST 02:05) |
-| ECS (FastAPI 감사) | Agent(journald) → Manager | Vector로 S3 별도 보존 |
-| CloudTrail | CloudWatch Logs → Metric Filter → Alarm → SNS → Slack | 원본은 S3 보존 |
-| GuardDuty | S3 → Wodle (대시보드용) / EventBridge → Lambda → Slack (실시간) | 중복 알림 방지를 위해 Slack 경로 이원화 |
-| VPC Flow Logs | REJECT만 S3 → Wodle | ACCEPT는 노이즈로 제외 |
-| **WAF** | S3 → Wodle | Firehose 경유 시 순수 JSON이라 Wodle 파싱 가능 |
-| **VPN** | CloudWatch → Wodle (직접) | CloudWatch 래퍼 포맷이라 S3 경유 시 Wodle 파싱 불가 → 터널 DOWN은 Lambda로 실시간 알림 병행 |
-| RDS (pgaudit) | CloudWatch Logs → Firehose → S3 → Wodle | 정상 트래픽(헬스체크·DR 복제 등) 선(先) 억제 후 이상행위만 탐지 |
-| **ALB** | 전용 SSE-S3 버킷 → Wodle | KMS CMK 버킷은 ALB 서비스 계정 권한 부재로 저장 불가 |
-| Cloud SQL (GCP DR) | HAProxy GCE(Agent) 경유 → Manager | Wazuh가 GCP Cloud Logging 직접 수집 모듈이 없어 우회 |
-| 모니터링 서버 (Grafana/Keycloak/OAuth2-Proxy) | Agent → Manager | SSO 통합으로 로그인 1회로 3개 대시보드 접근 |
-
-
-```
-[레포지토리 구조]
-hospital-hybrid-infrastructure/
-├── .github/
-│   └── workflows/          # GitHub Actions (CI/CD) 워크플로우 정의
-├── terraform/              # 인프라 코드 (IaC)
-│   ├── modules/            # 공통 재사용 모듈 (VPC, SG, IAM 등)
-│   ├── aws/                # AWS 인프라 (EKS, RDS, S3, WAF, Wazuh 등)
-│   ├── gcp/                # GCP 인프라 (Cold Standby DR, Cloud Storage 등)
-│   └── onprem/             # On-Premise (VMware, EMR 서버, Wazuh Manager 등)
-├── app/                    # 병원 웹 사이트 소스 코드 (Dockerize 대상)
-│   ├── dashboard/          # 운영 통합관리 대시보드
-│   └── portal/             # 사용자 전용 웹 사이트
-├── docs/                   # 산출물 (ISMS-P 정책서, 아키텍처 다이어그램 등)
-├── scripts/                # 공통 유틸리티 스크립트 (NTP 동기화, 로그 수집 등)
-└── README.md               # 프로젝트 개요 및 구축 가이드
-```
-
+| 온프레미스 (auth.log, DB/EMR/Vault 감사, FIM) | Agent → Manager | Cron으로 S3 원본 백업 (KST 02:05) |
+| ECS (FastAPI 감사) | Agent → Manager | Vector로 S3 별도 보존 |
+| CloudTrail | S3 → Wodle / Metric Filter → Alarm → Slack | 원본은 S3 보존 |
+| GuardDuty | S3 → Wodle (대시보드) / EventBridge → Slack (실시간) | 위험도 7 이상만 Slack |
+| WAF | S3 → Wodle | Firehose 경유로 순수 JSON 저장 |
+| VPN | CloudWatch → Wodle | 터널 DOWN은 CloudWatch 알람으로 실시간 알림 |
+| RDS (pgaudit) | CloudWatch Logs → Firehose → S3 → Wodle | 정상 트래픽 먼저 억제 후 이상 행위만 탐지 |
+| ALB | 전용 SSE-S3 버킷 → Wodle | KMS CMK 버킷은 ALB 서비스 계정 권한 문제로 저장 불가 |
+| Cloud SQL (GCP DR) | 수집 스크립트 → HAProxy GCE의 Agent → Manager | Wazuh에 GCP Cloud Logging 직접 수집 모듈이 없어 우회 |
+| 모니터링 서버 (Grafana, Keycloak) | Agent → Manager | |
