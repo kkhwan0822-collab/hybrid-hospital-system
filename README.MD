@@ -34,7 +34,7 @@
 ## 핵심 설계 포인트
 
 - **Terraform 코드 관리**: 담당한 관제와 로그 수집 인프라(CloudTrail, GuardDuty, VPC Flow Log, VPN, WAF 로그 수집, S3, Lambda)를 코드로 관리. 비밀번호와 서버 IP는 Terraform Cloud sensitive 변수로 설정. GitHub와 Terraform Cloud를 연동해 merge 시 Plan 자동 실행, Apply는 결과를 확인한 뒤 수동 실행
-- **Bedrock 일일 보안 보고서**: `EventBridge(08:30) → Lambda → S3 로그와 취약점 데이터 → Bedrock(Claude Haiku) → Slack`. 무엇부터 볼지 정하는 참고용 보고서라 Haiku로 충분하다고 판단
+- **Bedrock 일일 보안 보고서**: `EventBridge(08:30) → Lambda → S3 로그와 취약점 데이터 → Bedrock(Claude Haiku) → Slack`. 로그가 외부로 나가지 않도록 AWS 내부망만 사용하고, Bedrock이 입력 데이터를 모델 학습에 쓰지 않는 점을 확인한 뒤 채택. 보고서 형식이 정형화돼 있어 저비용 Haiku로 충분하다고 판단
 - **Prometheus, Grafana 모니터링**: Wazuh(보안 이벤트)와 별도로 인프라 상태를 보는 모니터링 서버 구성. 각 서버(AWS, GCP, 온프레미스)에 Alloy를 두고 지표를 Push로 수집. 프로세스 다운과 EC2 장애를 구분해 다른 알람 경로로 대응
 - **장애 자동 복구**: 관제, Indexer, 모니터링 서버 각각 골든 AMI와 Lambda로 자동 복구. EventBridge가 EC2 중지와 종료를 감지하면 Lambda가 같은 고정 IP로 서버를 다시 생성. Indexer와 모니터링 서버는 데이터를 별도 EBS에 두고 새 서버에 다시 연결해 데이터 유지
   - 복구 영상: [관제, Indexer, 모니터링 서버 복구](https://github.com/kkhwan0822-collab/hybrid-hospital-system/issues/2)
@@ -57,18 +57,21 @@ https://github.com/user-attachments/assets/d7541fd1-b508-431a-aafc-5c01944fed6c
 **1) 마스터 중지 시 대시보드가 멈추는 이중화 한계 → 단일 서버와 Lambda 자동 복구**
 마스터와 워커 클러스터에서 마스터를 멈추자 워커의 대시보드도 멈춤. 인증 토큰이 마스터에만 있고 대시보드가 마스터 API에만 연결되는 구조임을 공식 문서로 확인. 관제 서버가 멈춰도 에이전트가 로그를 보관해 손실이 없으므로 서버를 한 대로 줄이고 Lambda 자동 복구로 보완. **목표 10분 → 실측 3분 4초**
 
-**2) Indexer 단일 장애점**
+**2) Wodle 중복 수집과 CloudWatch 감지 지연**
+관제 서버가 2대일 때 두 서버 모두 Wodle을 켜면 같은 로그가 Indexer에 두 번 쌓여, 평소엔 1번 서버만 켜고 장애 시 2번 서버를 켜는 failover가 필요했음. 그런데 CloudWatch 기본 평가(60초 × 5회)로는 장애 감지에만 5분 이상 걸림. Manager에서 Cron으로 30초마다 상태 메트릭을 보내고 period를 30초(연속 2회)로 줄여 **감지 5분 → 약 60초**로 단축
+
+**3) Indexer 단일 장애점**
 3대 클러스터는 비용상 어려워 단일 Indexer로 구성. 대신 1시간마다 S3 스냅샷(최근 5개 보관)과 Lambda 자동 복구로 이중 대비
 
-**3) 모니터링 Pull → Push 전환**
-node_exporter Pull 방식은 대상 서버가 내려가 있는 동안 지표를 놓침. Alloy Push로 전환. Prometheus 서버는 고정 IP가 필요해 ASG 대신 CloudWatch 알람(Reboot, Recover)과 Lambda 복구로 가용성 확보
+**4) 모니터링 Pull → Push 전환**
+node_exporter Pull 방식은 버퍼가 없어 Prometheus 서버가 내려가 있는 동안의 지표가 유실됨. 지표를 로컬에 버퍼링했다가 보내는 Alloy Push 방식으로 전환. Prometheus 서버는 고정 IP가 필요해 ASG 대신 CloudWatch 알람(Reboot, Recover)과 Lambda 복구로 가용성 확보
 
-**4) Lambda 복구 시 EBS 충돌과 KMS 권한**
+**5) Lambda 복구 시 EBS 충돌과 KMS 권한**
 데이터 EBS가 붙은 채로 골든 AMI를 만들어 복구 시 빈 볼륨이 같은 자리에 생겨 충돌 → 데이터 EBS를 뗀 상태로 AMI 재생성. 볼륨이 KMS로 암호화되어 있어 Lambda 역할에 KMS 권한 5종(`kms:Encrypt/Decrypt/ReEncrypt*/GenerateDataKey*/CreateGrant`) 추가
 
 ## 로그 소스별 수집 구조
 
-10개 소스마다 필요한 실시간성과 AWS 서비스별 제약이 달라 소스별로 수집 경로를 다르게 설계
+11개 소스마다 필요한 실시간성과 AWS 서비스별 제약이 달라 소스별로 수집 경로를 다르게 설계
 
 | 소스 | 수집 경로 | 비고 |
 |---|---|---|
@@ -76,6 +79,7 @@ node_exporter Pull 방식은 대상 서버가 내려가 있는 동안 지표를 
 | ECS (FastAPI 감사) | Agent → Manager | Vector로 S3 별도 보존 |
 | CloudTrail | S3 → Wodle / Metric Filter → Alarm → Slack | 원본은 S3 보존 |
 | GuardDuty | S3 → Wodle (대시보드) / EventBridge → Slack (실시간) | 위험도 7 이상만 Slack |
+| VPC Flow Logs | REJECT만 S3 → Wodle | ACCEPT는 노이즈로 제외, 동일 IP 1분 내 50회 이상 REJECT는 포트스캔으로 Slack 알림 |
 | WAF | S3 → Wodle | Firehose 경유로 순수 JSON 저장 |
 | VPN | CloudWatch → Wodle | 터널 DOWN은 CloudWatch 알람으로 실시간 알림 |
 | RDS (pgaudit) | CloudWatch Logs → Firehose → S3 → Wodle | 정상 트래픽 먼저 억제 후 이상 행위만 탐지 |
@@ -83,7 +87,9 @@ node_exporter Pull 방식은 대상 서버가 내려가 있는 동안 지표를 
 | Cloud SQL (GCP DR) | 수집 스크립트 → HAProxy GCE의 Agent → Manager | Wazuh에 GCP Cloud Logging 직접 수집 모듈이 없어 우회 |
 | 모니터링 서버 (Grafana, Keycloak) | Agent → Manager | |
 
+## 레포지토리 구조
 
+```
 hybrid-hospital-system/
 ├── .github/workflows/      # GitHub Actions (ECR 푸시, DR 앱 배포, tfstate 백업 등)
 ├── terraform/
@@ -102,3 +108,4 @@ hybrid-hospital-system/
 ├── app/                    # 병원 웹 서비스 (환자, 의료진, DR 앱)
 ├── images/                 # README 이미지
 └── README.MD
+```
