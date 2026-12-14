@@ -82,3 +82,23 @@ node_exporter Pull 방식은 대상 서버가 내려가 있는 동안 지표를 
 | ALB | 전용 SSE-S3 버킷 → Wodle | KMS CMK 버킷은 ALB 서비스 계정 권한 문제로 저장 불가 |
 | Cloud SQL (GCP DR) | 수집 스크립트 → HAProxy GCE의 Agent → Manager | Wazuh에 GCP Cloud Logging 직접 수집 모듈이 없어 우회 |
 | 모니터링 서버 (Grafana, Keycloak) | Agent → Manager | |
+
+
+hybrid-hospital-system/
+├── .github/workflows/      # GitHub Actions (ECR 푸시, DR 앱 배포, tfstate 백업 등)
+├── terraform/
+│   ├── aws/
+│   │   ├── wazuh/          # [담당] Wazuh 관제 서버, Ansible 배포, 탐지 룰, 복구 Lambda, 일일 보고서
+│   │   ├── wazuh-indexer/  # [담당] Wazuh Indexer, 데이터 EBS, 복구 Lambda
+│   │   ├── monitoring/     # [담당] Prometheus, Grafana 모니터링 서버와 복구 Lambda
+│   │   ├── security/       # CloudTrail 알람, VPC Flow Log 등 보안 로그 설정
+│   │   ├── vpc, alb, ecs, rds, waf, vpn, kms, s3 ...
+│   │   └── bedrock/        # 비용 분석 Lambda
+│   ├── gcp/                # GCP DR (Cloud SQL, VPN, Proxy 등)
+│   └── cloudflare/         # DNS
+├── onprem-iac/             # 온프레미스 서버 구축 스크립트
+├── packer/                 # 이미지 빌드
+├── docker/                 # API, Nginx 컨테이너
+├── app/                    # 병원 웹 서비스 (환자, 의료진, DR 앱)
+├── images/                 # README 이미지
+└── README.MD
